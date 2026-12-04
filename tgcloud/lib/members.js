@@ -66,6 +66,9 @@ export const MSG_FULL = `The group is full (${MAX_ACTIVE_MEMBERS} members). For 
   + 'anonymous" on, so no one\'s identity is shown.';
 export const MSG_NO_NICKNAME = 'Could not pick a nickname for you. Try again later.';
 
+/** Most characters of a Telegram name kept for the owner. */
+const TG_NAME_MAX = 200;
+
 /**
  * Escapes text for Telegram's HTML parse mode.
  * @param {string} s
@@ -96,7 +99,9 @@ export function tgName(user) {
     .map((p) => (typeof p === 'string' ? p.trim() : ''))
     .filter((p) => p !== '');
   if (typeof user.username === 'string' && user.username !== '') parts.push(`@${user.username}`);
-  return parts.length === 0 ? null : parts.join(' ');
+  if (parts.length === 0) return null;
+  // Cut by code points so an emoji's surrogate pair is never split.
+  return Array.from(parts.join(' ')).slice(0, TG_NAME_MAX).join('');
 }
 
 /**
