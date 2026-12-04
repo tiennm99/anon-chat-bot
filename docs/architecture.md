@@ -54,18 +54,22 @@ Node's built-in `node:sqlite` and a fake Bot API.
    statement: each recipient's oldest open row, if it is ready. It sends each
    copy as one or two Bot API calls (text with the nickname header; a file
    through `copyMessage` with the header in its caption; a header message
-   first for stickers and video notes; a long text or caption split in two),
+   first for stickers and video notes; a long text or caption split in two,
+   the second message opening with an italic "↳" line naming the author),
    marks it `sent`, and stops
    when the call or time budget runs out or Telegram answers 429. Claimed rows
    that were not sent go back to `pending`. Then the tables are pruned.
 
 A delivery goes `pending` → `sending` (claimed) → `sent`, `skipped`
 (recipient no longer active, or author banned), `failed` (attempts used up,
-or a 400 that the `send<kind>` by file id fallback also gets) or `expired`
+or a 400 that the `send<kind>` by file id fallback also gets; a copy
+refused with a 400 or 403 always tries that fallback) or `expired`
 (older than `DELIVERY_TTL_S`). Any other failed send retries with exponential
 backoff. A claim whose invocation died is
 reclaimed after `LEASE_S`, and that reclaim counts as an attempt. A 403 or
-"chat not found" marks the recipient blocked and queues a "left" notice.
+"chat not found" marks the recipient blocked and queues a "left" notice; for
+a copy only the fallback's error counts, because the copy's error may come
+from the author's chat.
 
 ## Schema
 

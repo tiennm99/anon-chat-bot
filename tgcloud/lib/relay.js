@@ -320,7 +320,10 @@ export async function intake(deps, message) {
 
 /**
  * Sends one delivery's parts in order. A copy that Telegram refuses with a
- * 400 is retried once as `send<kind>` by the stored file id.
+ * 400 or 403 is retried once as `send<kind>` by the stored file id. A copy
+ * also reads the author's chat, so its error cannot tell that the recipient
+ * is gone; only the fallback's error, which involves the recipient alone,
+ * decides that.
  * @param {RelayDeps & { sentAny: boolean }} ctx
  * @param {number} chatId
  * @param {import('./render.js').Part[]} parts
@@ -330,7 +333,8 @@ async function sendParts(ctx, chatId, parts) {
   for (const part of parts) {
     let err = await call(ctx, chatId, part);
     if (err === 'stop') return { outcome: 'stop' };
-    if (err && part.fallback && apiCode(err) === 400 && !isGone(err)) {
+    const code = apiCode(err);
+    if (err && part.fallback && (code === 400 || code === 403)) {
       err = await call(ctx, chatId, part.fallback);
       if (err === 'stop') return { outcome: 'stop' };
       if (err && apiCode(err) === 400 && !isGone(err)) return { outcome: 'failed', err };

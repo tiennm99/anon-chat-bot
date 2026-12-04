@@ -48,6 +48,33 @@ describe('/newnickname', () => {
     expect((await getMember(db(), 1))?.nickname).toBe(member?.nickname);
   });
 
+  it('does not count the owner\'s /setnickname renames against the member', async () => {
+    await setOwner();
+    await addMember(db(), OWNER, { nickname: 'Owner Nine' });
+    await addMember(db(), 1, { nickname: 'Calm Fox' });
+    let current = 'calm fox';
+    for (let i = 1; i <= RENAMES_PER_DAY; i += 1) {
+      await say(OWNER, `/setnickname ${current} | Set Name ${i}`);
+      current = `set name ${i}`;
+    }
+    const renamed = await getMember(db(), 1);
+    expect(renamed?.nickname).toBe(`Set Name ${RENAMES_PER_DAY}`);
+    const history = JSON.parse(String(renamed?.history));
+    expect(history).toHaveLength(RENAMES_PER_DAY);
+    expect(history.every((/** @type {{ by: string }} */ e) => e.by === 'owner')).toBe(true);
+    clearCalls();
+    await say(1, '/newnickname');
+    expect(textsTo(1).at(-1)).toMatch(/^You are now/);
+  });
+
+  it('counts history entries with no recorded author as the member\'s own', async () => {
+    await addMember(db(), 1, { nickname: 'Calm Fox' });
+    const old = Array.from({ length: RENAMES_PER_DAY }, (_, i) => ({ name: `Old ${i}`, emoji: '🦊', from: T0, to: T0 }));
+    await db().run('UPDATE members SET history = :h WHERE user_id = 1', { ':h': JSON.stringify(old) });
+    await say(1, '/newnickname');
+    expect(textsTo(1).at(-1)).toMatch(/^You changed your nickname/);
+  });
+
   it('has no daily limit for the owner', async () => {
     await setOwner();
     await addMember(db(), OWNER, { nickname: 'Owner Nine' });

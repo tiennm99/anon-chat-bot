@@ -254,7 +254,7 @@ export async function setNickname(deps, args) {
       await deps.reply(`${who} already ${nicknameHtml(member)}.`);
       return;
     }
-    const outcome = await renameTo(deps.db, member, next, deps.now);
+    const outcome = await renameTo(deps.db, member, next, deps.now, self ? 'self' : 'owner');
     if (outcome.status === 'taken') {
       await deps.reply(`<b>${escapeHtml(next.nickname)}</b> is taken.`);
       return;

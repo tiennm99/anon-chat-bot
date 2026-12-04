@@ -25,18 +25,11 @@ export const FILE_KINDS = Object.freeze([
   { kind: 'sticker', method: 'sendSticker', field: 'sticker', caption: false, label: 'sticker' },
 ]);
 
-/** Entity fields copied from the author's message besides offset and length. */
-const ENTITY_EXTRA = ['url', 'user', 'language'];
-
 /**
- * A Telegram message entity.
- * @typedef {object} Entity
- * @property {string} type
- * @property {number} offset UTF-16 units
- * @property {number} length UTF-16 units
- * @property {string} [url]
- * @property {object} [user]
- * @property {string} [language]
+ * A Telegram message entity. Fields besides type, offset and length (url,
+ * user, language, unix_time, date_time_format and any added later) are kept
+ * as the author's message had them.
+ * @typedef {{ type: string, offset: number, length: number } & Record<string, unknown>} Entity
  */
 
 /**
@@ -111,18 +104,30 @@ export function fileLabel(kind) {
  * @returns {Entity[]}
  */
 export function shiftEntities(entities, shift) {
+  return sliceEntities(entities, 0, Infinity, shift);
+}
+
+/**
+ * Keeps the well-formed entities of a stored list that overlap the units
+ * `[start, end)` of their text, cut to that range and moved by `shift`.
+ * Custom emoji are dropped, as in {@link shiftEntities}.
+ * @param {unknown} entities parsed JSON, expected an array
+ * @param {number} start
+ * @param {number} end
+ * @param {number} shift
+ * @returns {Entity[]}
+ */
+function sliceEntities(entities, start, end, shift) {
   if (!Array.isArray(entities)) return [];
   /** @type {Entity[]} */
   const out = [];
   for (const e of entities) {
     if (!e || typeof e !== 'object' || typeof e.type !== 'string' || e.type === 'custom_emoji') continue;
     if (!Number.isInteger(e.offset) || !Number.isInteger(e.length) || e.offset < 0 || e.length <= 0) continue;
-    /** @type {Entity} */
-    const moved = { type: e.type, offset: e.offset + shift, length: e.length };
-    for (const key of ENTITY_EXTRA) {
-      if (e[key] !== undefined) moved[key] = e[key];
-    }
-    out.push(moved);
+    const from = Math.max(e.offset, start);
+    const to = Math.min(e.offset + e.length, end);
+    if (to <= from) continue;
+    out.push({ ...e, offset: from + shift, length: to - from });
   }
   return out;
 }
@@ -157,6 +162,60 @@ export function header(emoji, name) {
 }
 
 /**
+ * Returns the line that opens every message after the first of a split
+ * post, "↳ 🦊 Playful Fox" in italics. An author's own text never starts a
+ * message, so a bubble cannot pass for another member's post.
+ * @param {string | null} emoji
+ * @param {string | null} name
+ * @returns {{ text: string, entities: Entity[] }}
+ */
+export function continuation(emoji, name) {
+  const text = `↳ ${header(emoji, name).text}`;
+  return { text, entities: [{ type: 'italic', offset: 0, length: utf16Length(text) }] };
+}
+
+/**
+ * Splits a body into text messages of at most {@link TEXT_LIMIT} units. The
+ * first message starts with `first` and every later one with `next`, each
+ * followed by a line break; the author's entities are cut and moved along.
+ * A cut never separates a surrogate pair.
+ * @param {{ text: string, entities: Entity[] }} first
+ * @param {{ text: string, entities: Entity[] }} next
+ * @param {string} body
+ * @param {unknown} entities parsed JSON of the body's entities
+ * @returns {Part[]}
+ */
+function splitBody(first, next, body, entities) {
+  /** @type {Part[]} */
+  const parts = [];
+  let pos = 0;
+  do {
+    const lead = parts.length === 0 ? first : next;
+    const prefix = `${lead.text}\n`;
+    let end = Math.min(pos + TEXT_LIMIT - utf16Length(prefix), body.length);
+    if (end < body.length && end - 1 > pos && isLowSurrogate(body.charCodeAt(end))) end -= 1;
+    parts.push({
+      method: 'sendMessage',
+      params: {
+        text: prefix + body.slice(pos, end),
+        entities: [...lead.entities, ...sliceEntities(entities, pos, end, utf16Length(prefix) - pos)],
+      },
+    });
+    pos = end;
+  } while (pos < body.length);
+  return parts;
+}
+
+/**
+ * Tells whether a UTF-16 unit is the second half of a surrogate pair.
+ * @param {number} unit
+ * @returns {boolean}
+ */
+function isLowSurrogate(unit) {
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+/**
  * Returns the HTML of a join, return or leave notice.
  * @param {{ emoji?: string | null, nickname: string }} member
  * @param {import('./members.js').NoticeKind} kind
@@ -170,7 +229,8 @@ export function noticeHtml(member, kind) {
 
 /**
  * Plans the Bot API calls that deliver one post: the header and the content
- * in one message when they fit, else the header first.
+ * in one message when they fit. Otherwise the header comes first and every
+ * later message opens with a {@link continuation} line naming the author.
  * @param {RenderPost} post
  * @returns {Part[]}
  */
@@ -181,11 +241,9 @@ export function planParts(post) {
   const head = header(post.headerEmoji, post.headerName);
   const body = post.text ?? '';
   const joined = body === '' ? head.text : `${head.text}\n${body}`;
-  const joinedEntities = [
-    ...head.entities,
-    ...shiftEntities(parseEntities(post.entities), utf16Length(head.text) + 1),
-  ];
-  const bodyEntities = shiftEntities(parseEntities(post.entities), 0);
+  const authorEntities = parseEntities(post.entities);
+  const joinedEntities = [...head.entities, ...shiftEntities(authorEntities, utf16Length(head.text) + 1)];
+  const cont = continuation(post.headerEmoji, post.headerName);
   const headerMessage = { method: 'sendMessage', params: { text: head.text, entities: head.entities } };
 
   const file = fileKind(post.fileKind);
@@ -193,7 +251,7 @@ export function planParts(post) {
     if (utf16Length(joined) <= TEXT_LIMIT) {
       return [{ method: 'sendMessage', params: { text: joined, entities: joinedEntities } }];
     }
-    return [headerMessage, { method: 'sendMessage', params: { text: body, entities: bodyEntities } }];
+    return splitBody(head, cont, body, authorEntities);
   }
 
   const source = { from_chat_id: post.srcChatId, message_id: post.srcMessageId };
@@ -215,7 +273,7 @@ export function planParts(post) {
     params: { ...source, ...caption },
     fallback: { method: file.method, params: { [file.field]: post.fileId, ...caption } },
   }];
-  if (!fits) parts.push({ method: 'sendMessage', params: { text: body, entities: bodyEntities } });
+  if (!fits) parts.push(...splitBody(cont, cont, body, authorEntities));
   return parts;
 }
 

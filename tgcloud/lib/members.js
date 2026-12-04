@@ -292,6 +292,14 @@ export const MSG_RENAME_FAILED = 'Could not change your nickname. Try again late
  * @property {string} key
  * @property {number} from unix seconds the name was taken
  * @property {number} to unix seconds the name was dropped
+ * @property {RenameBy} by who dropped it; entries from before this was
+ *   recorded count as the member's own
+ */
+
+/**
+ * Who made a rename: the member with /newnickname, or the owner with
+ * /setnickname. Only the member's own renames count against the daily limit.
+ * @typedef {'self' | 'owner'} RenameBy
  */
 
 /**
@@ -315,6 +323,7 @@ export function pastNicknames(member) {
       key: typeof e.key === 'string' ? e.key : nicknameKey(e.name),
       from: e.from,
       to: e.to,
+      by: e.by === 'owner' ? 'owner' : 'self',
     }));
 }
 
@@ -323,9 +332,10 @@ export function pastNicknames(member) {
  * the newest {@link HISTORY_KEEP} kept.
  * @param {Member} member
  * @param {number} now unix seconds
+ * @param {RenameBy} by
  * @returns {string} JSON
  */
-function historyAfterRename(member, now) {
+function historyAfterRename(member, now, by) {
   const list = pastNicknames(member);
   list.push({
     name: member.nickname,
@@ -333,6 +343,7 @@ function historyAfterRename(member, now) {
     key: member.nicknameKey,
     from: member.nicknameAt,
     to: now,
+    by,
   });
   return JSON.stringify(list.slice(-HISTORY_KEEP));
 }
@@ -351,14 +362,15 @@ function historyAfterRename(member, now) {
  * @param {Member} member as read
  * @param {{ nickname: string, emoji: string }} next
  * @param {number} now unix seconds
+ * @param {RenameBy} [by] who renames; the member by default
  * @returns {Promise<RenameOutcome>}
  */
-export async function renameTo(db, member, next, now) {
+export async function renameTo(db, member, next, now, by = 'self') {
   const row = await renameMember(db, member.userId, member.rev, {
     nickname: next.nickname,
     emoji: next.emoji,
     nicknameKey: nicknameKey(next.nickname),
-  }, historyAfterRename(member, now), now);
+  }, historyAfterRename(member, now, by), now);
   if (row) return { status: 'ok', member: row };
   const fresh = await getMember(db, member.userId);
   if (!fresh || fresh.rev !== member.rev) return { status: 'stale', member: fresh };
@@ -381,7 +393,7 @@ export async function showNickname(deps, member) {
 /**
  * Handles /newnickname from an active member: a new random nickname, at most
  * {@link RENAMES_PER_DAY} a local day for anyone but the owner, counted from
- * the kept history.
+ * the member's own renames in the kept history.
  * @param {MemberDeps} deps
  * @param {Member} member
  * @param {string} args text after the command
@@ -399,7 +411,7 @@ export async function newNickname(deps, member, args) {
   let current = member;
   // A second round only when the row changed under the first.
   for (let round = 0; round < 2; round += 1) {
-    if (!owner && pastNicknames(current).filter((p) => p.to >= midnight).length >= RENAMES_PER_DAY) {
+    if (!owner && pastNicknames(current).filter((p) => p.by === 'self' && p.to >= midnight).length >= RENAMES_PER_DAY) {
       const next = localStamp(midnight + 86400);
       await deps.reply(`You changed your nickname ${RENAMES_PER_DAY} times today. `
         + `You can change it again at ${next.time} ${next.day}/${next.month}.`);

@@ -39,11 +39,12 @@ describe('text', () => {
     expect(await db().get("SELECT count FROM usage WHERE kind = 'chat'", {})).toEqual({ count: 1 });
   });
 
-  it('sends a long text as a header and a body', async () => {
+  it('splits a long text, opening the second message with the author\'s name', async () => {
     await pair();
     const long = 'y'.repeat(4500);
     await say(1, long);
-    expect(textsTo(2)).toEqual(['🦊 Calm Fox', long]);
+    const first = 4096 - '🦊 Calm Fox\n'.length;
+    expect(textsTo(2)).toEqual([`🦊 Calm Fox\n${long.slice(0, first)}`, `↳ 🦊 Calm Fox\n${long.slice(first)}`]);
   });
 
   it('stores a redelivered message once', async () => {
@@ -74,7 +75,7 @@ describe('files', () => {
     const caption = 'c'.repeat(1100);
     await say(1, undefined, { photo: [{ file_id: 'p' }], caption });
     expect(methodsTo2()).toEqual(['copyMessage', 'sendMessage']);
-    expect(textsTo(2)).toEqual([caption]);
+    expect(textsTo(2)).toEqual([`↳ 🦊 Calm Fox\n${caption}`]);
   });
 
   it('sends the header before a sticker, and a video note the same way', async () => {

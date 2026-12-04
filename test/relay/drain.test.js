@@ -174,6 +174,36 @@ describe('failures', () => {
     expect(fake.calls[1].params).toMatchObject({ chat_id: 2, photo: 'PHOTO', caption: 'A\ncap' });
   });
 
+  it('does not blame the recipient for a copy refused as gone when the fallback works', async () => {
+    await members(4);
+    const { id } = await insertPost(db, {
+      kind: 'msg', authorId: 1, srcChatId: 1, srcMessageId: 9, text: 'cap', entities: null,
+      fileKind: 'photo', fileId: 'PHOTO', headerName: 'A', headerEmoji: null, noticeHtml: null,
+    }, T0);
+    await fanOut(db, id, 1);
+    fake.fail('copyMessage', 400, 'Bad Request: chat not found', undefined, 1);
+    fake.fail('copyMessage', 403, 'Forbidden: user is deactivated', undefined, 1);
+    const summary = await drain(deps());
+    expect(summary).toMatchObject({ sent: 3, skipped: 0 });
+    expect(fake.calls.map((c) => c.method)).toEqual(['copyMessage', 'sendPhoto', 'copyMessage', 'sendPhoto', 'copyMessage']);
+    for (const user of [2, 3, 4]) expect((await getMember(db, user))?.status).toBe('active');
+    expect((await deliveryRows(db)).map((r) => r.state)).toEqual(['sent', 'sent', 'sent']);
+  });
+
+  it('marks the recipient gone when the fallback of a media copy is refused as gone too', async () => {
+    await members(2);
+    const { id } = await insertPost(db, {
+      kind: 'msg', authorId: 1, srcChatId: 1, srcMessageId: 9, text: 'cap', entities: null,
+      fileKind: 'photo', fileId: 'PHOTO', headerName: 'A', headerEmoji: null, noticeHtml: null,
+    }, T0);
+    await fanOut(db, id, 1);
+    fake.fail('copyMessage', 403, 'Forbidden: bot was blocked by the user', undefined, 1);
+    fake.fail('sendPhoto', 403, 'Forbidden: bot was blocked by the user', undefined, 1);
+    expect(await drain(deps())).toMatchObject({ skipped: 1 });
+    expect(fake.calls.slice(0, 2).map((c) => c.method)).toEqual(['copyMessage', 'sendPhoto']);
+    expect((await getMember(db, 2))?.status).toBe('blocked');
+  });
+
   it('fails a copy whose fallback is refused too, and retries other errors with backoff', async () => {
     await members(3);
     const { id } = await insertPost(db, {

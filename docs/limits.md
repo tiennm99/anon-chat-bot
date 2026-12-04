@@ -14,9 +14,12 @@ given.
 | Command menu | command 1–32 characters, description 1–256 characters | `lib/commands.js` |
 
 Text and caption lengths are counted in UTF-16 units, as Telegram counts them.
-A text that does not fit with the nickname header goes out as a header
-message plus the text; a caption that does not fit keeps only the header, and
-the text follows as its own message.
+A text that does not fit with the nickname header is split: the first
+message holds the header and as much text as fits, the rest follows. A
+caption that does not fit keeps only the header, and the text follows as its
+own message. Every message after the first opens with an italic "↳" line
+naming the author, so no message starts with the author's own text and none
+can pass for another member's post.
 
 ## Platform measurements
 
@@ -97,10 +100,12 @@ Other bounds: `LEASE_S` = 60 s before an unfinished claim is taken again,
   from the measured per-call and per-row cost above, because the platform
   publishes no timeout or rate limit for invocations.
 - Captions are limited to 1024 UTF-16 units, Telegram's real caption limit.
+- Renames per day count only the member's own `/newnickname`; the owner's
+  `/setnickname` renames of a member do not use up that member's limit.
 - The local day (renames per day, `/stats` days) uses a fixed offset,
   `UTC_OFFSET_MINUTES`, because the isolate does not guarantee `Intl` time
   zones.
 - Files are not downloaded: copies use `copyMessage`, with a `send<kind>` by
-  the stored file id when Telegram refuses the copy with a 400.
+  the stored file id when Telegram refuses the copy with a 400 or 403.
 - Queued copies of a banned author are skipped. Copies of a member who left on
   their own are still delivered.
