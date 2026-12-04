@@ -336,3 +336,310 @@ export function errorCategory(err) {
   const code = /** @type {{ code?: unknown } | null} */ (err)?.code;
   return Number.isInteger(code) ? `api_${code}` : 'internal';
 }
+
+// ---------------------------------------------------------------------------
+// Posts and the delivery queue. Every query on open deliveries repeats the
+// partial index's predicate `state IN ('pending','sending')` as an AND term,
+// so SQLite can use that index instead of reading finished rows.
+
+/** Seconds a finished delivery is kept before it is pruned. */
+const DONE_KEEP_S = 86400;
+
+/** Seconds a notice must exist before the prune may remove it. */
+const NOTICE_MIN_AGE_S = 300;
+
+/**
+ * A post to store.
+ * @typedef {object} NewPost
+ * @property {'msg' | 'notice'} kind
+ * @property {number} authorId
+ * @property {number | null} srcChatId
+ * @property {number | null} srcMessageId
+ * @property {string | null} text
+ * @property {string | null} entities JSON
+ * @property {string | null} fileKind
+ * @property {string | null} fileId
+ * @property {string | null} headerName
+ * @property {string | null} headerEmoji
+ * @property {string | null} noticeHtml
+ */
+
+/**
+ * Stores a post once per source message. A redelivered message returns the
+ * id stored the first time.
+ * @param {Db} db
+ * @param {NewPost} post
+ * @param {number} now unix seconds
+ * @returns {Promise<{ id: number, created: boolean }>}
+ */
+export async function insertPost(db, post, now) {
+  const result = await db.run(
+    'INSERT INTO posts (kind, author_id, src_chat_id, src_message_id, text, entities, file_kind, '
+      + 'file_id, header_name, header_emoji, notice_html, created_at) '
+      + 'VALUES (:kind, :author, :srcChat, :srcMsg, :text, :entities, :fileKind, :fileId, '
+      + ':headerName, :headerEmoji, :noticeHtml, :now) '
+      + 'ON CONFLICT (src_chat_id, src_message_id) DO NOTHING RETURNING id',
+    {
+      ':kind': post.kind,
+      ':author': post.authorId,
+      ':srcChat': post.srcChatId,
+      ':srcMsg': post.srcMessageId,
+      ':text': post.text,
+      ':entities': post.entities,
+      ':fileKind': post.fileKind,
+      ':fileId': post.fileId,
+      ':headerName': post.headerName,
+      ':headerEmoji': post.headerEmoji,
+      ':noticeHtml': post.noticeHtml,
+      ':now': now,
+    },
+  );
+  const row = result.rows?.[0];
+  if (row) return { id: Number(row.id), created: true };
+  const existing = await db.get(
+    'SELECT id FROM posts WHERE src_chat_id = :srcChat AND src_message_id = :srcMsg',
+    { ':srcChat': post.srcChatId, ':srcMsg': post.srcMessageId },
+  );
+  if (!existing) throw new Error('post was neither inserted nor found');
+  return { id: Number(existing.id), created: false };
+}
+
+/**
+ * Queues one copy of a post for every active member except its author.
+ * Running it again for the same post adds nothing for the same members.
+ * @param {Db} db
+ * @param {number} postId
+ * @param {number} authorId
+ * @returns {Promise<number>} deliveries added
+ */
+export async function fanOut(db, postId, authorId) {
+  const result = await db.run(
+    'INSERT INTO deliveries (post_id, recipient_id) '
+      + "SELECT :post, user_id FROM members WHERE status = 'active' AND user_id <> :author "
+      + 'ON CONFLICT DO NOTHING',
+    { ':post': postId, ':author': authorId },
+  );
+  return Number(result.rowsAffected);
+}
+
+/**
+ * Marks open deliveries of posts older than the TTL as expired: pending
+ * ones, and sending ones whose lease ran out.
+ * @param {Db} db
+ * @param {number} now unix seconds
+ * @param {number} leaseS
+ * @param {number} ttlS
+ * @returns {Promise<number>} deliveries expired
+ */
+export async function expireDeliveries(db, now, leaseS, ttlS) {
+  const result = await db.run(
+    "UPDATE deliveries SET state = 'expired', done_at = :now "
+      + "WHERE state IN ('pending','sending') "
+      + "AND (state = 'pending' OR claimed_at < :leaseCut) "
+      + 'AND post_id IN (SELECT id FROM posts WHERE created_at < :ttlCut)',
+    { ':now': now, ':leaseCut': now - leaseS, ':ttlCut': now - ttlS },
+  );
+  return Number(result.rowsAffected);
+}
+
+/**
+ * Claims up to `limit` deliveries in one statement. Only each recipient's
+ * oldest open delivery is a candidate, and only when it is ready (pending
+ * past its backoff, or sending with an expired lease), so a recipient's
+ * copies arrive in order. A lease reclaim counts as an attempt.
+ * @param {Db} db
+ * @param {number} now unix seconds; stored as the claim stamp
+ * @param {number} leaseS
+ * @param {number} limit
+ * @returns {Promise<number[]>} claimed ids, ascending
+ */
+export async function claimDeliveries(db, now, leaseS, limit) {
+  if (limit <= 0) return [];
+  const result = await db.run(
+    "UPDATE deliveries SET state = 'sending', claimed_at = :now, "
+      + "attempts = attempts + (state = 'sending') "
+      + 'WHERE id IN ('
+      + 'SELECT h.id FROM deliveries h '
+      + "WHERE h.state IN ('pending','sending') "
+      + 'AND h.id IN (SELECT min(id) FROM deliveries '
+      + "WHERE state IN ('pending','sending') GROUP BY recipient_id) "
+      + "AND ((h.state = 'pending' AND h.not_before <= :now) "
+      + "OR (h.state = 'sending' AND h.claimed_at < :leaseCut)) "
+      + 'ORDER BY h.id LIMIT :n) '
+      + 'RETURNING id',
+    { ':now': now, ':leaseCut': now - leaseS, ':n': limit },
+  );
+  return (result.rows ?? []).map((r) => Number(r.id)).sort((a, b) => a - b);
+}
+
+/**
+ * Builds `:i0, :i1, …` placeholders and their values for an id list.
+ * @param {ReadonlyArray<number>} ids
+ * @returns {{ list: string, params: Record<string, number> }}
+ */
+function idParams(ids) {
+  if (ids.length === 0) throw new Error('id list is empty');
+  /** @type {Record<string, number>} */
+  const params = {};
+  const names = ids.map((id, i) => {
+    params[`:i${i}`] = id;
+    return `:i${i}`;
+  });
+  return { list: names.join(', '), params };
+}
+
+/**
+ * A claimed delivery with what sending it needs.
+ * @typedef {object} BatchRow
+ * @property {number} id
+ * @property {number} postId
+ * @property {number} recipientId
+ * @property {number} attempts
+ * @property {number} claimedAt
+ * @property {string} recipientStatus
+ * @property {string | null} authorStatus null when the author has no row
+ * @property {import('./render.js').RenderPost & { authorId: number }} post
+ */
+
+/**
+ * Loads claimed deliveries with their post and both members. A delivery
+ * whose post or recipient row is gone is not returned.
+ * @param {Db} db
+ * @param {ReadonlyArray<number>} ids
+ * @returns {Promise<BatchRow[]>} ascending by id
+ */
+export async function loadBatch(db, ids) {
+  const { list, params } = idParams(ids);
+  const rows = await db.all(
+    'SELECT d.id AS id, d.post_id AS post_id, d.recipient_id AS recipient_id, '
+      + 'd.attempts AS attempts, d.claimed_at AS claimed_at, '
+      + 'p.kind AS kind, p.author_id AS author_id, p.src_chat_id AS src_chat_id, '
+      + 'p.src_message_id AS src_message_id, p.text AS text, p.entities AS entities, '
+      + 'p.file_kind AS file_kind, p.file_id AS file_id, p.header_name AS header_name, '
+      + 'p.header_emoji AS header_emoji, p.notice_html AS notice_html, '
+      + 'r.status AS recipient_status, a.status AS author_status '
+      + 'FROM deliveries d '
+      + 'JOIN posts p ON p.id = d.post_id '
+      + 'JOIN members r ON r.user_id = d.recipient_id '
+      + 'LEFT JOIN members a ON a.user_id = p.author_id '
+      + `WHERE d.id IN (${list}) ORDER BY d.id`,
+    params,
+  );
+  /**
+   * @param {unknown} v
+   * @returns {string | null}
+   */
+  const str = (v) => (v == null ? null : String(v));
+  /**
+   * @param {unknown} v
+   * @returns {number | null}
+   */
+  const num = (v) => (v == null ? null : Number(v));
+  return rows.map((r) => ({
+    id: Number(r.id),
+    postId: Number(r.post_id),
+    recipientId: Number(r.recipient_id),
+    attempts: Number(r.attempts),
+    claimedAt: Number(r.claimed_at),
+    recipientStatus: String(r.recipient_status),
+    authorStatus: str(r.author_status),
+    post: {
+      kind: /** @type {'msg' | 'notice'} */ (String(r.kind)),
+      authorId: Number(r.author_id),
+      srcChatId: num(r.src_chat_id),
+      srcMessageId: num(r.src_message_id),
+      text: str(r.text),
+      entities: str(r.entities),
+      fileKind: str(r.file_kind),
+      fileId: str(r.file_id),
+      headerName: str(r.header_name),
+      headerEmoji: str(r.header_emoji),
+      noticeHtml: str(r.notice_html),
+    },
+  }));
+}
+
+/**
+ * Finishes a claimed delivery, only while this claim still holds it.
+ * @param {Db} db
+ * @param {number} id
+ * @param {number} claimedAt the claim stamp
+ * @param {'sent' | 'skipped' | 'failed'} state
+ * @param {number} now unix seconds
+ * @returns {Promise<boolean>} true when the row changed
+ */
+export async function finishDelivery(db, id, claimedAt, state, now) {
+  if (!['sent', 'skipped', 'failed'].includes(state)) throw new Error(`not a final state: ${state}`);
+  const result = await db.run(
+    'UPDATE deliveries SET state = :state, done_at = :now '
+      + "WHERE id = :id AND state = 'sending' AND claimed_at = :claimedAt",
+    { ':id': id, ':state': state, ':now': now, ':claimedAt': claimedAt },
+  );
+  return Number(result.rowsAffected) === 1;
+}
+
+/**
+ * Puts a claimed delivery back after a send error, counting the attempt.
+ * @param {Db} db
+ * @param {number} id
+ * @param {number} claimedAt the claim stamp
+ * @param {number} attempts the new attempt count
+ * @param {number} notBefore unix seconds before which it is not retried
+ * @returns {Promise<boolean>} true when the row changed
+ */
+export async function retryDelivery(db, id, claimedAt, attempts, notBefore) {
+  const result = await db.run(
+    "UPDATE deliveries SET state = 'pending', claimed_at = NULL, attempts = :attempts, "
+      + 'not_before = :notBefore '
+      + "WHERE id = :id AND state = 'sending' AND claimed_at = :claimedAt",
+    { ':id': id, ':claimedAt': claimedAt, ':attempts': attempts, ':notBefore': notBefore },
+  );
+  return Number(result.rowsAffected) === 1;
+}
+
+/**
+ * Returns unsent claimed deliveries to pending without counting an attempt.
+ * @param {Db} db
+ * @param {ReadonlyArray<number>} ids
+ * @param {number} claimedAt the claim stamp
+ * @returns {Promise<number>} deliveries released
+ */
+export async function releaseDeliveries(db, ids, claimedAt) {
+  if (ids.length === 0) return 0;
+  const { list, params } = idParams(ids);
+  const result = await db.run(
+    "UPDATE deliveries SET state = 'pending', claimed_at = NULL "
+      + `WHERE id IN (${list}) AND state = 'sending' AND claimed_at = :claimedAt`,
+    { ...params, ':claimedAt': claimedAt },
+  );
+  return Number(result.rowsAffected);
+}
+
+/**
+ * Bounds the relay tables: keeps the newest `keep` messages and any post
+ * with open deliveries, drops notices nobody is still owed, and drops
+ * finished deliveries after a day.
+ * @param {Db} db
+ * @param {number} now unix seconds
+ * @param {number} keep messages kept for the backlog
+ * @returns {Promise<void>}
+ */
+export async function pruneRelay(db, now, keep) {
+  const noOpen = 'NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.post_id = posts.id '
+    + "AND d.state IN ('pending','sending'))";
+  await db.run(
+    "DELETE FROM posts WHERE kind = 'msg' "
+      + "AND id NOT IN (SELECT id FROM posts WHERE kind = 'msg' ORDER BY id DESC LIMIT :keep) "
+      + `AND ${noOpen}`,
+    { ':keep': keep },
+  );
+  // The age floor keeps a notice that is still being fanned out.
+  await db.run(
+    `DELETE FROM posts WHERE kind = 'notice' AND created_at < :cut AND ${noOpen}`,
+    { ':cut': now - NOTICE_MIN_AGE_S },
+  );
+  await db.run(
+    "DELETE FROM deliveries WHERE state NOT IN ('pending','sending') AND done_at < :cut",
+    { ':cut': now - DONE_KEEP_S },
+  );
+}

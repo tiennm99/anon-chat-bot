@@ -1,10 +1,29 @@
 // Runs when a user blocks or unblocks the bot in their private chat. A block
 // makes an active member blocked, and the others are told they left. An
-// unblock changes nothing: the user sends /start to come back.
+// unblock changes nothing: the user sends /start to come back. Every
+// invocation then drains the delivery queue.
 
-import { db } from 'sdk';
+import { api, db } from 'sdk';
 import { blocked } from '../lib/members.js';
+import { drainAndPrune, enqueueNotice, newBudget } from '../lib/relay.js';
 import { errorCategory, markUpdate, recordError } from '../lib/store.js';
+
+/**
+ * Logs and records a failure by category only.
+ * @param {unknown} err
+ * @param {string} place
+ * @param {number} now unix seconds
+ * @returns {Promise<void>}
+ */
+async function fail(err, place, now) {
+  const category = errorCategory(err);
+  console.error(`${place} failed`, category);
+  try {
+    await recordError(db, category, place, now);
+  } catch {
+    // The database is what failed; the log line above is all that is left.
+  }
+}
 
 /**
  * @param {{
@@ -17,27 +36,30 @@ export default async function (change, ctx) {
   const chat = change?.chat;
   const userId = chat?.id;
   if (chat?.type !== 'private' || !Number.isSafeInteger(userId) || /** @type {number} */ (userId) <= 0) return;
-  if (change.new_chat_member?.status !== 'kicked') return;
 
-  const now = Math.floor(Date.now() / 1000);
-  try {
-    const updateId = ctx?.update?.update_id;
-    if (Number.isSafeInteger(updateId) && !(await markUpdate(db, /** @type {number} */ (updateId), now))) {
-      return;
-    }
-    await blocked({
-      db,
-      now,
-      // Notices are not sent yet: the hook does nothing.
-      enqueueNotice: async () => {},
-    }, /** @type {number} */ (userId));
-  } catch (err) {
-    const category = errorCategory(err);
-    console.error('my_chat_member handler failed', category);
+  const clock = () => Date.now();
+  const budget = newBudget(clock);
+  const now = Math.floor(clock() / 1000);
+  if (change.new_chat_member?.status === 'kicked') {
     try {
-      await recordError(db, category, 'my_chat_member', now);
-    } catch {
-      // The database is what failed; the log line above is all that is left.
+      const updateId = ctx?.update?.update_id;
+      const fresh = !Number.isSafeInteger(updateId)
+        || (await markUpdate(db, /** @type {number} */ (updateId), now));
+      if (fresh) {
+        await blocked({
+          db,
+          now,
+          enqueueNotice: (member, kind) => enqueueNotice(db, member, kind, now),
+        }, /** @type {number} */ (userId));
+      }
+    } catch (err) {
+      await fail(err, 'my_chat_member', now);
     }
+  }
+
+  try {
+    await drainAndPrune({ db, api, clock, budget });
+  } catch (err) {
+    await fail(err, 'drain', Math.floor(clock() / 1000));
   }
 }
