@@ -653,7 +653,7 @@ export async function pruneRelay(db, now, keep) {
  * @returns {Promise<Member[]>}
  */
 export async function listMembers(db) {
-  const rows = await db.all('SELECT * FROM members ORDER BY joined_at, user_id');
+  const rows = await db.all('SELECT * FROM members ORDER BY joined_at, user_id', {});
   return rows.map((r) => /** @type {Member} */ (toMember(r)));
 }
 
@@ -761,7 +761,7 @@ export async function usageTotals(db, kind, fromDay) {
  * @returns {Promise<Record<string, number>>} every status, 0 when none
  */
 export async function statusCounts(db) {
-  const rows = await db.all('SELECT status, count(*) AS n FROM members GROUP BY status');
+  const rows = await db.all('SELECT status, count(*) AS n FROM members GROUP BY status', {});
   /** @type {Record<string, number>} */
   const out = Object.fromEntries(MEMBER_STATUSES.map((s) => [s, 0]));
   for (const r of rows) out[String(r.status)] = Number(r.n);
@@ -786,8 +786,9 @@ export async function queueHealth(db) {
     'SELECT count(*) AS n, min(p.created_at) AS oldest FROM deliveries d '
       + 'JOIN posts p ON p.id = d.post_id '
       + "WHERE d.state IN ('pending','sending')",
+    {},
   );
-  const failed = await db.get("SELECT count(*) AS n FROM deliveries WHERE state = 'failed'");
+  const failed = await db.get("SELECT count(*) AS n FROM deliveries WHERE state = 'failed'", {});
   return {
     open: Number(open?.n ?? 0),
     oldestOpenAt: open?.oldest == null ? null : Number(open.oldest),
