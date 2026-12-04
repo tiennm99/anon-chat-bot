@@ -402,6 +402,14 @@ export async function drain(deps) {
           summary.skipped += 1;
           continue;
         }
+        if (row.attempts >= MAX_ATTEMPTS) {
+          // Lease reclaims count as attempts: a copy whose send keeps hanging
+          // the invocation is given up instead of being retried until the TTL.
+          await finishDelivery(db, id, claimedAt, 'failed', seconds(clock()));
+          unsent.delete(id);
+          summary.failed += 1;
+          continue;
+        }
         const parts = planParts(row.post);
         if (budget.calls < parts.length) {
           stop = true;
