@@ -30,6 +30,15 @@ changes on a throwaway test bot with its own login, never on a bot people use.
 Schema changes stay additive: drop a column, table or index only through
 `.deprecated()`.
 
+## Automatic deploy
+
+Every push to `main` deploys once lint and tests pass (the `deploy` job in
+`.github/workflows/ci.yml`): `tgcloud push --force`, `tgcloud migrate --safe`,
+then `npm run register-menu`. It needs the repository secret `TGCLOUD_TOKEN`,
+the bot's CLI token from BotFather's Serverless menu. `--safe` applies only
+safe schema changes; a change the CLI flags as a warning needs a manual
+`npx tgcloud migrate`.
+
 ## Measurement checklist
 
 Some platform behaviour is not measured yet (`docs/limits.md`). On a test bot

@@ -21,3 +21,27 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test
+
+  # Deploys to Telegram Serverless after the checks pass on a push to main.
+  # TGCLOUD_TOKEN is the bot's CLI token from BotFather's Serverless menu.
+  deploy:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      TGCLOUD_TOKEN: ${{ secrets.TGCLOUD_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # The runner has no local sync state, so the repo always wins.
+      - run: npx tgcloud push --force
+      # Only safe schema changes apply here; warning changes need a manual migrate.
+      - run: npx tgcloud migrate --safe
+      - run: npm run register-menu
