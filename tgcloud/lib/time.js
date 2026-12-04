@@ -26,3 +26,26 @@ export function localMidnight(now, offsetMinutes = UTC_OFFSET_MINUTES) {
   const local = Math.floor(now) + shift;
   return local - (((local % DAY_S) + DAY_S) % DAY_S) - shift;
 }
+
+/**
+ * Returns the parts of a moment's local date and time, zero-padded.
+ * @param {number} at unix seconds
+ * @param {number} [offsetMinutes] local offset from UTC
+ * @returns {{ year: string, month: string, day: string, time: string }} `time` is HH:MM
+ */
+export function localStamp(at, offsetMinutes = UTC_OFFSET_MINUTES) {
+  const iso = new Date((Math.floor(at) + offsetMinutes * 60) * 1000).toISOString();
+  return { year: iso.slice(0, 4), month: iso.slice(5, 7), day: iso.slice(8, 10), time: iso.slice(11, 16) };
+}
+
+/**
+ * Names the local offset, as "UTC+07:00".
+ * @param {number} [offsetMinutes] local offset from UTC
+ * @returns {string}
+ */
+export function offsetLabel(offsetMinutes = UTC_OFFSET_MINUTES) {
+  const sign = offsetMinutes < 0 ? '-' : '+';
+  const abs = Math.abs(offsetMinutes);
+  const pad = (/** @type {number} */ n) => String(n).padStart(2, '0');
+  return `UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}

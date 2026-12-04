@@ -643,3 +643,154 @@ export async function pruneRelay(db, now, keep) {
     { ':cut': now - DONE_KEEP_S },
   );
 }
+
+// ---------------------------------------------------------------------------
+// Commands: renames, member lists, the backlog and /stats.
+
+/**
+ * Lists every member, in the order they joined.
+ * @param {Db} db
+ * @returns {Promise<Member[]>}
+ */
+export async function listMembers(db) {
+  const rows = await db.all('SELECT * FROM members ORDER BY joined_at, user_id');
+  return rows.map((r) => /** @type {Member} */ (toMember(r)));
+}
+
+/**
+ * Renames a member in one compare-and-set statement: nothing changes when
+ * the row's `rev` moved since it was read, or when another member holds the
+ * new key (the conflict is ignored, never thrown).
+ * @param {Db} db
+ * @param {number} userId
+ * @param {number} rev the `rev` the caller read
+ * @param {{ nickname: string, emoji: string, nicknameKey: string }} next
+ * @param {string} history the new history, JSON
+ * @param {number} now unix seconds
+ * @returns {Promise<Member | null>} the updated row, or null when nothing changed
+ */
+export async function renameMember(db, userId, rev, next, history, now) {
+  const result = await db.run(
+    'UPDATE OR IGNORE members SET nickname = :nickname, emoji = :emoji, nickname_key = :key, '
+      + 'nickname_at = :now, history = :history, rev = rev + 1 '
+      + 'WHERE user_id = :user AND rev = :rev RETURNING *',
+    {
+      ':user': userId,
+      ':rev': rev,
+      ':nickname': next.nickname,
+      ':emoji': next.emoji,
+      ':key': next.nicknameKey,
+      ':history': history,
+      ':now': now,
+    },
+  );
+  return toMember(result.rows?.[0]);
+}
+
+/**
+ * A stored message as the backlog shows it.
+ * @typedef {object} BacklogPost
+ * @property {number} authorId
+ * @property {string | null} text
+ * @property {string | null} fileKind
+ * @property {number} createdAt unix seconds
+ */
+
+/**
+ * Returns the newest relayed messages, oldest first. Notices are left out.
+ * @param {Db} db
+ * @param {number} limit
+ * @returns {Promise<BacklogPost[]>}
+ */
+export async function latestMessages(db, limit) {
+  const rows = await db.all(
+    "SELECT author_id, text, file_kind, created_at FROM posts WHERE kind = 'msg' "
+      + 'ORDER BY id DESC LIMIT :n',
+    { ':n': limit },
+  );
+  return rows.reverse().map((r) => ({
+    authorId: Number(r.author_id),
+    text: r.text == null ? null : String(r.text),
+    fileKind: r.file_kind == null ? null : String(r.file_kind),
+    createdAt: Number(r.created_at),
+  }));
+}
+
+/**
+ * One user's usage over a period.
+ * @typedef {object} UsageTotal
+ * @property {number} userId
+ * @property {string | null} tgName
+ * @property {number} count
+ * @property {Record<string, number>} subs per command; empty for chat
+ */
+
+/**
+ * Sums usage per user from a day on, most used first, then by user id.
+ * @param {Db} db
+ * @param {'chat' | 'command'} kind
+ * @param {string} fromDay local date, YYYY-MM-DD; this day is counted
+ * @returns {Promise<UsageTotal[]>}
+ */
+export async function usageTotals(db, kind, fromDay) {
+  const rows = await db.all(
+    'SELECT u.user_id AS user_id, u.sub AS sub, sum(u.count) AS n, m.tg_name AS tg_name '
+      + 'FROM usage u LEFT JOIN members m ON m.user_id = u.user_id '
+      + 'WHERE u.kind = :kind AND u.day >= :from GROUP BY u.user_id, u.sub',
+    { ':kind': kind, ':from': fromDay },
+  );
+  /** @type {Map<number, UsageTotal>} */
+  const byUser = new Map();
+  for (const r of rows) {
+    const userId = Number(r.user_id);
+    let total = byUser.get(userId);
+    if (!total) {
+      total = { userId, tgName: r.tg_name == null ? null : String(r.tg_name), count: 0, subs: {} };
+      byUser.set(userId, total);
+    }
+    const n = Number(r.n);
+    total.count += n;
+    if (r.sub) total.subs[String(r.sub)] = (total.subs[String(r.sub)] ?? 0) + n;
+  }
+  return [...byUser.values()].sort((a, b) => b.count - a.count || a.userId - b.userId);
+}
+
+/**
+ * Counts members per status.
+ * @param {Db} db
+ * @returns {Promise<Record<string, number>>} every status, 0 when none
+ */
+export async function statusCounts(db) {
+  const rows = await db.all('SELECT status, count(*) AS n FROM members GROUP BY status');
+  /** @type {Record<string, number>} */
+  const out = Object.fromEntries(MEMBER_STATUSES.map((s) => [s, 0]));
+  for (const r of rows) out[String(r.status)] = Number(r.n);
+  return out;
+}
+
+/**
+ * The delivery queue's health for /stats.
+ * @typedef {object} QueueHealth
+ * @property {number} open deliveries pending or being sent
+ * @property {number | null} oldestOpenAt unix seconds of the oldest open copy's post
+ * @property {number} failed failed deliveries still kept
+ */
+
+/**
+ * Reads the delivery queue's health.
+ * @param {Db} db
+ * @returns {Promise<QueueHealth>}
+ */
+export async function queueHealth(db) {
+  const open = await db.get(
+    'SELECT count(*) AS n, min(p.created_at) AS oldest FROM deliveries d '
+      + 'JOIN posts p ON p.id = d.post_id '
+      + "WHERE d.state IN ('pending','sending')",
+  );
+  const failed = await db.get("SELECT count(*) AS n FROM deliveries WHERE state = 'failed'");
+  return {
+    open: Number(open?.n ?? 0),
+    oldestOpenAt: open?.oldest == null ? null : Number(open.oldest),
+    failed: Number(failed?.n ?? 0),
+  };
+}

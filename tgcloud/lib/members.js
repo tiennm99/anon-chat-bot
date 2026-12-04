@@ -3,7 +3,8 @@
 // reply sender, the clock and the hooks for notices and the backlog are
 // injected, so the caller decides how each Bot API call is paid for.
 
-import { MAX_ACTIVE_MEMBERS } from './config.js';
+import { helpText } from './commands.js';
+import { HISTORY_KEEP, MAX_ACTIVE_MEMBERS, RENAMES_PER_DAY } from './config.js';
 import { assign, nicknameKey } from './nickname.js';
 import {
   getMember,
@@ -11,8 +12,10 @@ import {
   nicknameHolder,
   reactivateMember,
   recordError,
+  renameMember,
   setMemberStatus,
 } from './store.js';
+import { localMidnight, localStamp } from './time.js';
 
 /** @typedef {import('./store.js').Db} Db */
 /** @typedef {import('./store.js').Member} Member */
@@ -32,10 +35,11 @@ import {
  */
 
 /**
- * Sends one HTML reply to the user's private chat; throws on failure.
+ * Sends one HTML reply to the user's private chat. Resolves false, sending
+ * nothing, when the invocation may send no more; throws on a failed send.
  * @callback Reply
  * @param {string} html text with HTML markup; dynamic parts already escaped
- * @returns {Promise<void>}
+ * @returns {Promise<boolean>} true when sent
  */
 
 /**
@@ -105,20 +109,6 @@ export function tgName(user) {
 }
 
 /**
- * The member commands, for /help and the join message.
- * @returns {string}
- */
-export function helpText() {
-  return [
-    '/messages: show the latest messages',
-    '/nickname: show your nickname',
-    '/newnickname: pick another random nickname',
-    '/stop: leave the group',
-    '/help: list the commands',
-  ].join('\n');
-}
-
-/**
  * The reply to the /start that joined the group.
  * @param {Member} member
  * @returns {string}
@@ -130,7 +120,7 @@ export function introText(member) {
     + 'It is not fully anonymous: <b>the owner can see who sent each message</b>, and what '
     + 'you write or send (text, file names, file metadata such as a photo\'s location, '
     + 'photos, captions) can still identify you.\n\n'
-    + helpText();
+    + helpText(false);
 }
 
 /**
@@ -266,18 +256,197 @@ async function rejoin(deps, member) {
     return;
   }
   if (member.status === 'active') {
-    await deps.reply(helpText());
+    await deps.reply(helpText(isOwner(deps, member.userId)));
     return;
   }
   const back = await reactivateMember(deps.db, member.userId, deps.now, capRule(deps));
   if (back) {
     await deps.enqueueNotice(back, 'returned');
-    await deps.reply(`${MSG_WELCOME_BACK}\n\n${helpText()}`);
+    await deps.reply(`${MSG_WELCOME_BACK}\n\n${helpText(isOwner(deps, member.userId))}`);
     return;
   }
   // Nothing changed: the status moved since it was read, or the group is full.
   const current = await getMember(deps.db, member.userId);
   if (current?.status === 'banned') await deps.reply(MSG_REMOVED);
-  else if (current?.status === 'active') await deps.reply(helpText());
+  else if (current?.status === 'active') await deps.reply(helpText(isOwner(deps, member.userId)));
   else await deps.reply(MSG_FULL);
+}
+
+/**
+ * Tells whether a user is the owner.
+ * @param {{ ownerId: number }} deps
+ * @param {number} userId
+ * @returns {boolean}
+ */
+export function isOwner(deps, userId) {
+  return deps.ownerId > 0 && userId === deps.ownerId;
+}
+
+export const MSG_RENAME_FAILED = 'Could not change your nickname. Try again later.';
+
+/**
+ * One past nickname, as kept in a member's history.
+ * @typedef {object} PastNickname
+ * @property {string} name
+ * @property {string} emoji "" when there was none
+ * @property {string} key
+ * @property {number} from unix seconds the name was taken
+ * @property {number} to unix seconds the name was dropped
+ */
+
+/**
+ * Parses a member's stored history, dropping malformed entries.
+ * @param {Member} member
+ * @returns {PastNickname[]} oldest first
+ */
+export function pastNicknames(member) {
+  let list;
+  try {
+    list = JSON.parse(member.history);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((e) => e && typeof e.name === 'string' && Number.isFinite(e.from) && Number.isFinite(e.to))
+    .map((e) => ({
+      name: e.name,
+      emoji: typeof e.emoji === 'string' ? e.emoji : '',
+      key: typeof e.key === 'string' ? e.key : nicknameKey(e.name),
+      from: e.from,
+      to: e.to,
+    }));
+}
+
+/**
+ * Returns the history after a rename at `now`: the current name appended,
+ * the newest {@link HISTORY_KEEP} kept.
+ * @param {Member} member
+ * @param {number} now unix seconds
+ * @returns {string} JSON
+ */
+function historyAfterRename(member, now) {
+  const list = pastNicknames(member);
+  list.push({
+    name: member.nickname,
+    emoji: member.emoji,
+    key: member.nicknameKey,
+    from: member.nicknameAt,
+    to: now,
+  });
+  return JSON.stringify(list.slice(-HISTORY_KEEP));
+}
+
+/**
+ * What one rename attempt did: `ok` with the new row, `stale` with the
+ * re-read row when it changed since it was read (null when it is gone),
+ * or `taken` when another member holds the new key.
+ * @typedef {{ status: 'ok', member: Member } | { status: 'stale', member: Member | null }
+ *   | { status: 'taken' }} RenameOutcome
+ */
+
+/**
+ * Renames a member read at `member.rev`, in one compare-and-set statement.
+ * @param {Db} db
+ * @param {Member} member as read
+ * @param {{ nickname: string, emoji: string }} next
+ * @param {number} now unix seconds
+ * @returns {Promise<RenameOutcome>}
+ */
+export async function renameTo(db, member, next, now) {
+  const row = await renameMember(db, member.userId, member.rev, {
+    nickname: next.nickname,
+    emoji: next.emoji,
+    nicknameKey: nicknameKey(next.nickname),
+  }, historyAfterRename(member, now), now);
+  if (row) return { status: 'ok', member: row };
+  const fresh = await getMember(db, member.userId);
+  if (!fresh || fresh.rev !== member.rev) return { status: 'stale', member: fresh };
+  return { status: 'taken' };
+}
+
+/**
+ * Handles /nickname from an active member.
+ * @param {MemberDeps} deps
+ * @param {Member} member
+ * @returns {Promise<void>}
+ */
+export async function showNickname(deps, member) {
+  const hint = isOwner(deps, member.userId)
+    ? '/newnickname picks a new random one; /setnickname [emoji] [name] sets yours.'
+    : `/newnickname picks a new random one, up to ${RENAMES_PER_DAY} times a day.`;
+  await deps.reply(`You are ${nicknameHtml(member)}. ${hint}`);
+}
+
+/**
+ * Handles /newnickname from an active member: a new random nickname, at most
+ * {@link RENAMES_PER_DAY} a local day for anyone but the owner, counted from
+ * the kept history.
+ * @param {MemberDeps} deps
+ * @param {Member} member
+ * @param {string} args text after the command
+ * @returns {Promise<void>}
+ */
+export async function newNickname(deps, member, args) {
+  const owner = isOwner(deps, member.userId);
+  if (args !== '') {
+    const hint = owner ? ' /setnickname [emoji] [name] sets yours.' : '';
+    await deps.reply(`/newnickname takes no name: it picks a random one.${hint}`);
+    return;
+  }
+  const { db, now } = deps;
+  const midnight = localMidnight(now);
+  let current = member;
+  // A second round only when the row changed under the first.
+  for (let round = 0; round < 2; round += 1) {
+    if (!owner && pastNicknames(current).filter((p) => p.to >= midnight).length >= RENAMES_PER_DAY) {
+      const next = localStamp(midnight + 86400);
+      await deps.reply(`You changed your nickname ${RENAMES_PER_DAY} times today. `
+        + `You can change it again at ${next.time} ${next.day}/${next.month}.`);
+      return;
+    }
+    const from = current;
+    /** @type {Member | null} */
+    let stale = null;
+    /** @type {import('./nickname.js').AssignResult<Member> | null} */
+    const result = await assign(async (candidate) => {
+      if (nicknameKey(candidate.name) === from.nicknameKey) return { status: 'taken' };
+      const outcome = await renameTo(db, from, { nickname: candidate.name, emoji: candidate.emoji }, now);
+      if (outcome.status === 'ok') return { status: 'ok', value: outcome.member };
+      if (outcome.status === 'stale') {
+        stale = outcome.member;
+        return { status: 'stop' };
+      }
+      return { status: 'taken' };
+    }, deps.rand);
+
+    if (!result) {
+      await recordError(db, 'nickname_exhausted', 'rename', now);
+      break;
+    }
+    if (result.status === 'ok' && result.value) {
+      await deps.reply(`You are now ${nicknameHtml(result.value)}. Old messages show the new name.`);
+      return;
+    }
+    const fresh = /** @type {Member | null} */ (stale);
+    if (fresh?.status !== 'active') {
+      await deps.reply(fresh?.status === 'banned' ? MSG_REMOVED : MSG_NOT_JOINED);
+      return;
+    }
+    current = fresh;
+  }
+  await deps.reply(MSG_RENAME_FAILED);
+}
+
+/**
+ * Handles /help: the command list, the owner's commands for the owner, and
+ * how to join for anyone who is not an active member.
+ * @param {MemberDeps} deps
+ * @param {number} userId
+ * @returns {Promise<void>}
+ */
+export async function help(deps, userId) {
+  const gate = await activeMember(deps.db, userId);
+  const list = helpText(isOwner(deps, userId));
+  await deps.reply(gate.member ? list : `${gate.reason}\n\n${list}`);
 }
